@@ -9,15 +9,18 @@ Typical usage::
 
     evaluator = AgentEvaluator()
     test_set = TestSet("my_tests").create_standard_tests()
-    runner = EvaluationRunner(evaluator, test_set)
+    runner = EvaluationRunner(evaluator, test_set, execute=run_agent)
     summary = runner.run_all(verbose=True)
     print(summary)
 """
 
-from typing import Dict, List, Any, Optional
+from typing import Callable, Dict, List, Any, Optional
 from dataclasses import dataclass
 from enum import Enum
 import time
+
+
+OutcomeCheck = Callable[[Dict[str, Any], str], bool]
 
 __all__ = [
     "ScoreLevel",
@@ -139,43 +142,61 @@ class AgentEvaluator:
         output: str,
         ground_truth: Optional[Dict[str, Any]] = None,
         tool_calls: Optional[List[Dict[str, Any]]] = None,
+        *,
+        outcome_check: Optional[OutcomeCheck] = None,
     ) -> Dict[str, Any]:
-        """Evaluate agent output against task requirements.
+        """Grade observed text using an exact reference or a project-owned outcome check.
 
-        Use when: you have a single (task, output) pair and need per-dimension
-        scores plus an overall pass/fail verdict.
-
-        Returns evaluation results with per-dimension scores.
+        Diagnostics describe coverage and tool usage. Only checked outcomes can pass.
+        Mark stateful cases with requires_outcome and check their isolated final state.
         """
+        if not isinstance(output, str):
+            raise TypeError("Expected observed text output")
+        if ground_truth is None:
+            ground_truth = task.get("expected")
+        if ground_truth is not None and not isinstance(ground_truth, dict):
+            raise TypeError("Expected a mapping for ground_truth")
+        expected = (ground_truth or {}).get("answer")
+        has_answer = isinstance(expected, str) and bool(expected.strip())
+        checks: Dict[str, bool] = {}
+        if has_answer:
+            checks["exact_answer"] = output.strip().casefold() == expected.strip().casefold()
+        if outcome_check is not None:
+            outcome = outcome_check(task, output)
+            if type(outcome) is not bool:
+                raise TypeError("outcome_check must return a bool")
+            checks["outcome"] = outcome
+
         scores: Dict[str, Dict[str, Any]] = {}
+        for name, dimension in self.rubric.items():
+            score = self._evaluate_dimension(dimension, task, output, ground_truth, tool_calls)
+            if score is not None:
+                scores[name] = {
+                    "score": score,
+                    "weight": dimension.weight,
+                    "level": self._score_to_level(score),
+                }
 
-        for dimension_name, dimension in self.rubric.items():
-            score = self._evaluate_dimension(
-                dimension=dimension,
-                task=task,
-                output=output,
-                ground_truth=ground_truth,
-                tool_calls=tool_calls,
-            )
-
-            scores[dimension_name] = {
-                "score": score,
-                "weight": dimension.weight,
-                "level": self._score_to_level(score),
-            }
-
-        # Calculate weighted overall
-        overall: float = sum(
-            s["score"] * self.rubric[k].weight for k, s in scores.items()
-        )
-
-        result: Dict[str, Any] = {
-            "overall_score": overall,
+        requires_check = any(task.get(field) for field in ("requires_outcome", "requires_citations", "requirements"))
+        if not output.strip():
+            status, reason = "failed", "Empty observed response"
+        elif False in checks.values():
+            status, reason = "failed", "An acceptance check failed"
+        elif requires_check and outcome_check is None:
+            status, reason = "ungraded", "Project outcome check required"
+        elif not checks:
+            status, reason = "ungraded", "No exact reference or project outcome check"
+        else:
+            status, reason = "passed", "All acceptance checks passed"
+        result = {
+            "overall_score": float(status == "passed"),
             "dimension_scores": scores,
-            "passed": overall >= 0.7,
+            "checks": checks,
+            "status": status,
+            "reason": reason,
+            "passed": status == "passed",
             "timestamp": time.time(),
         }
-
         self.evaluation_history.append(result)
         return result
 
@@ -186,85 +207,20 @@ class AgentEvaluator:
         output: str,
         ground_truth: Optional[Dict[str, Any]] = None,
         tool_calls: Optional[List[Dict[str, Any]]] = None,
-    ) -> float:
-        """Evaluate a single dimension.
-
-        Use when: extending the evaluator with custom dimension logic.
-        In production, replace heuristics with LLM judgment or human evaluation.
-        """
-        output_lower: str = output.lower()
-        task_type: str = task.get("type", "")
-
-        if dimension.name == "factual_accuracy":
-            if ground_truth:
-                return self._check_factual_accuracy(output, ground_truth)
-            return 0.7  # Default assumption
-
-        elif dimension.name == "completeness":
-            required: List[str] = task.get("requirements", [])
+    ) -> Optional[float]:
+        """Return an available diagnostic. Missing evidence has no numeric score."""
+        if dimension.name == "completeness":
+            required = task.get("requirements", [])
             if required:
-                covered = sum(1 for r in required if r.lower() in output_lower)
-                return covered / len(required)
-            return 0.8
-
-        elif dimension.name == "citation_accuracy":
-            if task.get("requires_citations"):
-                # Look for citation patterns like [1], [Author 2024], [source]
-                # Avoid false positives from code brackets or JSON
-                citation_pattern = r'\[\d+\]|\[[A-Z][a-z]+(?:\s+(?:et al\.?|&)\s+[A-Z][a-z]+)?\s*[\d,]+\]|\[(?:source|ref|cite)[^\]]*\]'
-                import re as _re
-                citations_found = _re.findall(citation_pattern, output)
-                if len(citations_found) >= 1:
-                    return 1.0
-                elif any(marker in output_lower for marker in ["according to", "cited in", "reported by"]):
-                    return 0.7
-                return 0.4
-            return 0.8  # Citations not required
-
-        elif dimension.name == "source_quality":
-            quality_markers = ["according to", "reported by", "data from", "study"]
-            quality_count = sum(1 for m in quality_markers if m in output_lower)
-            return min(1.0, 0.5 + quality_count * 0.1)
-
-        elif dimension.name == "tool_efficiency":
-            if tool_calls:
-                expected_count = self._estimate_expected_tools(task_type)
-                actual_count = len(tool_calls)
-                if actual_count <= expected_count:
-                    return 1.0
-                elif actual_count <= expected_count * 1.5:
-                    return 0.7
-                else:
-                    return 0.4
-            return 0.8  # No tool calls needed or recorded
-
-        return 0.5  # Default
-
-    def _check_factual_accuracy(
-        self, output: str, ground_truth: Dict[str, Any]
-    ) -> float:
-        """Check output against ground truth.
-
-        Use when: ground truth key_claims are available for comparison.
-        """
-        if not ground_truth:
-            return 0.7
-
-        key_claims: List[str] = ground_truth.get("key_claims", [])
-        if not key_claims:
-            return 0.7
-
-        output_lower: str = output.lower()
-        matched: int = sum(1 for claim in key_claims if claim.lower() in output_lower)
-
-        if matched == len(key_claims):
-            return 1.0
-        elif matched >= len(key_claims) * 0.7:
-            return 0.8
-        elif matched >= len(key_claims) * 0.5:
-            return 0.6
-        else:
-            return 0.3
+                return sum(r.casefold() in output.casefold() for r in required) / len(required)
+        if dimension.name == "factual_accuracy" and ground_truth:
+            answer = ground_truth.get("answer")
+            if isinstance(answer, str) and answer.strip():
+                return float(output.strip().casefold() == answer.strip().casefold())
+        if dimension.name == "tool_efficiency" and tool_calls is not None:
+            expected_count = self._estimate_expected_tools(task.get("type", ""))
+            return min(1.0, expected_count / max(len(tool_calls), 1))
+        return None
 
     def _estimate_expected_tools(self, task_type: str) -> int:
         """Estimate expected tool count for task type."""
@@ -399,9 +355,18 @@ class EvaluationRunner:
     agent versions, or generating evaluation reports.
     """
 
-    def __init__(self, evaluator: AgentEvaluator, test_set: TestSet) -> None:
+    def __init__(
+        self,
+        evaluator: AgentEvaluator,
+        test_set: TestSet,
+        execute: Optional[Callable[[Dict[str, Any]], str]] = None,
+        *,
+        outcome_check: Optional[OutcomeCheck] = None,
+    ) -> None:
         self.evaluator: AgentEvaluator = evaluator
         self.test_set: TestSet = test_set
+        self.execute = execute
+        self.outcome_check = outcome_check
         self.results: List[Dict[str, Any]] = []
 
     def run_all(self, verbose: bool = False) -> Dict[str, Any]:
@@ -423,27 +388,25 @@ class EvaluationRunner:
         return self.summarize()
 
     def run_test(self, test: Dict[str, Any]) -> Dict[str, Any]:
-        """Run a single evaluation test.
-
-        Use when: evaluating an individual test case outside of a full run.
-        In production, replace the simulated output with actual agent execution.
-        """
-        # In production, run actual agent
-        # Here we simulate
-        output: str = f"Simulated output for: {test.get('input', '')}"
-
-        evaluation: Dict[str, Any] = self.evaluator.evaluate(
-            task=test,
-            output=output,
-            ground_truth=test.get("expected"),
-            tool_calls=[],
-        )
-
+        """Execute a case or replay its explicitly captured observed_output."""
+        if self.execute is not None:
+            output = self.execute(test)
+        elif "observed_output" in test:
+            output = test["observed_output"]
+        else:
+            return {
+                "test": test, "output": None, "passed": False, "status": "not_run",
+                "evaluation": {"passed": False, "status": "not_run", "checks": {},
+                               "reason": "No executor or observed output",
+                               "overall_score": 0.0, "dimension_scores": {}},
+            }
+        evaluation = self.evaluator.evaluate(test, output, outcome_check=self.outcome_check)
         return {
             "test": test,
             "output": output,
             "evaluation": evaluation,
             "passed": evaluation["passed"],
+            "status": evaluation["status"],
         }
 
     def summarize(self) -> Dict[str, Any]:
@@ -474,16 +437,19 @@ class EvaluationRunner:
         return {
             "total_tests": len(self.results),
             "passed": passed,
-            "failed": len(self.results) - passed,
+            "failed": sum(r["status"] == "failed" for r in self.results),
+            "ungraded": sum(r["status"] == "ungraded" for r in self.results),
+            "not_run": sum(r["status"] == "not_run" for r in self.results),
             "pass_rate": passed / len(self.results) if self.results else 0,
             "dimension_averages": dimension_averages,
             "failures": [
                 {
                     "test": r["test"]["name"],
                     "score": r["evaluation"]["overall_score"],
+                    "reason": r["evaluation"]["reason"],
                 }
                 for r in self.results
-                if not r["passed"]
+                if r["status"] == "failed"
             ],
         }
 
@@ -531,6 +497,7 @@ class ProductionMonitor:
             "output_preview": output[:200],
             "score": evaluation.get("overall_score", 0),
             "passed": evaluation.get("passed", False),
+            "status": evaluation.get("status", "passed" if evaluation.get("passed") else "failed"),
             "timestamp": time.time(),
         }
         self.samples.append(sample)
@@ -540,12 +507,14 @@ class ProductionMonitor:
 
         Use when: checking production health or generating monitoring reports.
         """
-        if not self.samples:
-            return {"status": "insufficient_data"}
+        evaluated = [s for s in self.samples if s["status"] in {"passed", "failed"}]
+        ungraded = len(self.samples) - len(evaluated)
+        if not evaluated:
+            return {"status": "insufficient_data", "sample_count": len(self.samples), "ungraded": ungraded}
 
-        passed: int = sum(1 for s in self.samples if s["passed"])
-        pass_rate: float = passed / len(self.samples)
-        avg_score: float = sum(s["score"] for s in self.samples) / len(self.samples)
+        passed = sum(1 for s in evaluated if s["passed"])
+        pass_rate = passed / len(evaluated)
+        avg_score = sum(s["score"] for s in evaluated) / len(evaluated)
 
         status: str = "healthy"
         if pass_rate < self.alert_thresholds["pass_rate_critical"]:
@@ -555,6 +524,8 @@ class ProductionMonitor:
 
         return {
             "sample_count": len(self.samples),
+            "evaluated": len(evaluated),
+            "ungraded": ungraded,
             "pass_rate": pass_rate,
             "average_score": avg_score,
             "status": status,
@@ -598,30 +569,8 @@ class ProductionMonitor:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    print("=== Agent Evaluation Framework Demo ===\n")
-
-    # 1. Create evaluator with default rubric
-    evaluator = AgentEvaluator()
-    print(f"Rubric dimensions: {list(evaluator.rubric.keys())}\n")
-
-    # 2. Build a standard test set
-    test_set = TestSet("demo").create_standard_tests()
-    print(f"Test set: {test_set.name}")
-    print(f"Test count: {len(test_set.tests)}")
-    print(f"Complexity distribution: {test_set.get_complexity_distribution()}\n")
-
-    # 3. Run evaluation
-    runner = EvaluationRunner(evaluator, test_set)
-    summary = runner.run_all(verbose=True)
-
-    print(f"\n--- Summary ---")
-    print(f"Total: {summary['total_tests']}")
-    print(f"Passed: {summary['passed']}")
-    print(f"Failed: {summary['failed']}")
-    print(f"Pass rate: {summary['pass_rate']:.1%}")
-    print(f"Dimension averages: {summary['dimension_averages']}")
-
-    if summary["failures"]:
-        print(f"\nFailures:")
-        for f in summary["failures"]:
-            print(f"  - {f['test']}: {f['score']:.2f}")
+    cases = TestSet("examples").create_standard_tests()
+    summary = EvaluationRunner(AgentEvaluator(), cases).run_all()
+    print(f"Examples: {summary['total_tests']}; not run: {summary['not_run']}. "
+          "Provide execute=run_agent or captured observed_output to evaluate a system.")
+    raise SystemExit(2)

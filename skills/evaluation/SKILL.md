@@ -1,28 +1,21 @@
 ---
 name: evaluation
-description: "This skill should be used when building agent evaluation systems: deterministic checks, regression suites, multi-dimensional rubrics, quality gates, production monitoring, baseline comparison, and outcome measurement for agent pipelines."
+description: "Evaluate agent outcomes against project fixtures, observed final state, and regression cases. Use for agent quality gates, judge calibration, or comparing agent runs."
 ---
 
 # Evaluation Methods for Agent Systems
 
 Evaluate agent systems differently from traditional software because agents make dynamic decisions, are non-deterministic between runs, and often lack single correct answers. Build evaluation frameworks that account for these characteristics, provide actionable feedback, catch regressions, and validate that context engineering choices achieve intended effects.
 
-## When to Activate
+## Start in the project
 
-Activate this skill when:
-- Testing agent performance systematically
-- Validating context engineering choices
-- Measuring improvements over time
-- Catching regressions before deployment
-- Building quality gates for agent pipelines
-- Comparing different agent configurations
-- Evaluating production systems continuously
+Open the project's evaluation instructions, versioned cases, fixtures, test runner, and expected outcomes. Reproduce a case through the same entry point a user would use, against an isolated fixture. For replay, retain the captured response and the state or trace from that same run.
 
-Do not activate this skill for adjacent work owned by other skills:
-- Designing the LLM judge itself, pairwise comparison, judge calibration, or bias mitigation: `advanced-evaluation`.
-- Designing autonomous control surfaces, novelty gates, rollback, or PR approval boundaries: `harness-engineering`.
-- Debugging a specific context failure mode before measuring it: `context-degradation`.
-- Comparing harness-driven and model-driven compaction across context budgets, or profiling a model's compaction behavior: `compaction-control-profiling`.
+For a state change, inspect the authoritative fixture before and after. For example, an order needs consent, exactly one stored order after replay, and an unchanged cart if consent is withheld. Choose assertions that reflect the actual project. Count executed, failed, ungraded and unexecuted cases separately. Report provider, fixture and device coverage explicitly when relevant.
+
+Use [evaluation design](../agent-architecture/references/evaluation-design.md) to define required outcomes or calibrate a judge against labeled examples. Use `context-engineering` for context loss and `agent-architecture` for permission or execution boundaries.
+
+[The bundled Python helper](scripts/evaluator.py) grades observed text using an exact `expected.answer` or a project-owned boolean `outcome_check(task, output)`. Pass an executor to `EvaluationRunner`, or supply `observed_output` captured from the actual run. For stateful cases set `requires_outcome=True` and supply an independently observed state check. A text-only acceptance check compares the entire trimmed answer without case distinctions. Use a project checker for wording variations and case-sensitive answers. Cases with requirements or required citations need a project checker even when their exact answer matches. Empty observed text fails. Missing acceptance evidence is `ungraded`. Missing execution is `not_run`. This text helper is for tasks with a visible response; state-only agents should use their project's state tests. Diagnostic dimensions and aggregate reporting cannot override a failed acceptance check.
 
 ## Core Concepts
 
@@ -30,7 +23,7 @@ Focus evaluation on outcomes rather than execution paths, because agents may fin
 
 Use multi-dimensional rubrics instead of single scores because one number hides critical failures in specific dimensions. Capture factual accuracy, completeness, citation accuracy, source quality, and tool efficiency as separate dimensions, then weight them for the use case.
 
-Use model-judged evaluation only after deterministic checks and rubrics are stable. When the work centers on judge prompts, pairwise comparison, calibration, or bias mitigation, switch to Advanced Evaluation.
+Use model-judged evaluation only after deterministic checks and rubrics are stable. When the work centers on judge prompts, pairwise comparison, calibration, or bias mitigation, use the project's labeled examples and the evaluation-design reference above.
 
 Run deterministic validation before LLM judgment whenever the artifact has machine-checkable structure. Schema validity, duplicate keys, rubric math, manifest sync, retrieval status, and required evidence paths should fail fast before an evaluator spends tokens or returns a subjective score.
 
@@ -139,7 +132,7 @@ Follow this sequence to build an evaluation framework, because skipping early st
 
 1. Define quality dimensions relevant to the use case before writing any evaluation code, because dimensions chosen later tend to reflect what is easy to measure rather than what matters.
 2. Create rubrics with clear, descriptive level definitions so evaluators (human or LLM) produce consistent scores.
-3. Build test sets from real usage patterns and edge cases, stratified by complexity, with at least 50 cases for reliable signal.
+3. Build test sets from real usage patterns and edge cases, stratified by complexity, reporting case counts and repeated trials when comparing noisy results.
 4. Implement automated evaluation pipelines that run on every significant change.
 5. Establish baseline metrics before making changes so improvements can be measured against a known reference.
 6. Run evaluations on all significant changes and compare against the baseline.
@@ -159,15 +152,12 @@ Guard against these common failures that undermine evaluation reliability:
 
 ## Examples
 
-**Example 1: Simple Evaluation**
+**Example 1: Exact result from an observed response**
 ```python
-def evaluate_agent_response(response, expected):
-    rubric = load_rubric()
-    scores = {}
-    for dimension, config in rubric.items():
-        scores[dimension] = assess_dimension(response, expected, dimension)
-    overall = weighted_average(scores, config["weights"])
-    return {"passed": overall >= 0.7, "scores": scores}
+result = AgentEvaluator().evaluate(
+    {"input": "Return only the capital of France.", "expected": {"answer": "Paris"}},
+    observed_response,
+)
 ```
 
 **Example 2: Test Set Structure**
@@ -246,22 +236,16 @@ gate:
 3. **Test set contamination**: Eval examples leak into training data or prompt templates, inflating scores. Keep eval sets versioned and separate from any data used in prompts or fine-tuning.
 4. **Metric gaming**: Optimizing for the metric rather than actual quality produces agents that score well but disappoint users. Cross-validate automated metrics against human judgments regularly.
 5. **Single-dimension scoring**: One aggregate number hides critical failures in specific dimensions. Always report per-dimension scores alongside the overall score, and fail the eval if any single dimension falls below its minimum threshold.
-6. **Eval set too small**: Fewer than 50 examples produces unreliable signal with high variance between runs. Scale the eval set to at least 50 cases and report confidence intervals.
+6. **Eval set too small**: Report the size and scope of the case set; use repeated trials and uncertainty estimates when the data support them.
 7. **Not stratifying by difficulty**: Easy examples inflate overall scores, masking failures on hard cases. Report scores per complexity stratum and weight the overall score to prevent easy-case dominance.
 8. **Treating eval as one-time**: Evaluation must be continuous, not a launch gate. Agent quality drifts as models update, tools change, and usage patterns evolve. Run evals on every change and on a regular production cadence.
 
 ## Integration
 
-This skill owns outcome measurement and quality gates. Adjacent skills own specialized evaluator design and control-loop governance:
-
-- `advanced-evaluation`: LLM-as-judge prompt design, pairwise comparison, calibration, and bias mitigation.
-- `harness-engineering`: locked evaluators, editable surfaces, rollback, and human approval boundaries.
-- `context-degradation`: detecting and measuring degradation patterns.
-- `context-optimization`: measuring token, cost, latency, and quality effects of optimizations.
-- `compaction-control-profiling`: compaction-specific conditions and metrics for deciding who controls compaction per model.
-- `multi-agent-patterns`: evaluating coordination quality and parallelization trade-offs.
-- `tool-design`: evaluating tool selection and recovery effectiveness.
-- `memory-systems`: evaluating memory retrieval and retention quality.
+- `agent-architecture` — acceptance criteria, state transitions, permissions, and scenario design.
+- `context-engineering` — measuring retrieval, memory, and context changes.
+- `multi-agent-patterns` — differences between a single agent and coordinated execution.
+- `tool-design` — tool selection, argument quality, and recovery.
 
 ## References
 
