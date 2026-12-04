@@ -10,7 +10,6 @@
 | Выбор нескольких агентов и передача работы | [multi-agent-patterns](skills/multi-agent-patterns) |
 | Проверка фактического результата и регрессий | [evaluation — версия студии](skills/evaluation) |
 | Трассировка, наборы примеров и эксперименты | [langfuse](https://github.com/langfuse/skills/tree/efd9779f40348acdf6e38b1631ddfa3c48c9d5d2/skills/langfuse) |
-| Разработка на Mastra | [mastra — версия студии](https://github.com/TheBatashev/mastra-agent-skills/tree/batashev/installed-mastra/skills/mastra) · [исходная ревизия](https://github.com/mastra-ai/skills/tree/c3d736d05ed950b679cbd34842a851d867534cf7/skills/mastra) |
 
 **Установка в Codex.** Скопируйте нужные каталоги целиком в `~/.codex/skills/` рядом друг с другом. Для `agent-architecture` возьмите полный пакет по ссылке из таблицы. После установки начните новый сеанс.
 
